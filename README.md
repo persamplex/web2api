@@ -98,6 +98,18 @@ docker compose logs --no-log-prefix --since 2h web2api | grep -F "$WEB2API_REQUE
 
 Use the published host port if `WEB2API_PORT` is set. `/health` indicates that the HTTP service is alive. `/ready` also requires a connected Chromium process.
 
+### Chromium sandbox blocked by AppArmor
+
+If `/health` is 200, `/ready` is 503, and `browser.startup_failed` reports `sandbox_denied`, check the host's Linux audit log. Run these read-only commands on the Docker host with the required journal access.
+
+```bash
+docker compose logs --since 15m web2api | grep -F browser.startup_failed
+docker info --format '{{json .SecurityOptions}}'
+sudo journalctl -k --since '15 minutes ago' --no-pager | grep -E 'apparmor=.*DENIED.*userns_create'
+```
+
+A denial for `userns_create` under `docker-default` means the host profile blocked a user namespace Chromium needs for its sandbox. Hand the audit entry to the host administrator to review a service-specific [AppArmor profile for Docker](https://docs.docker.com/engine/security/apparmor/). Keep Chromium's sandbox and the Compose seccomp profile enabled. Once the approved host configuration is active, verify `/ready`, the running container's profile, and access to a trace created before a container recreation.
+
 | Symptom | Events to inspect | What to check |
 | --- | --- | --- |
 | HTTP 401 or 403 | `auth.denied`, `http.rejected` | Bearer key status, dashboard session, configured origin, HTTPS proxy and CSRF header |
