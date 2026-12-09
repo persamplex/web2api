@@ -1,0 +1,19 @@
+services:
+  web2api:
+    build: .
+    init: true
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      PRIVATE_BROWSER_ORIGINS: ${PRIVATE_BROWSER_ORIGINS:-}
+    volumes:
+      - data:/data
+    shm_size: 256mb
+    security_opt:
+      - seccomp:./docker/chromium-seccomp.json
+    restart: unless-stopped
+
+volumes:
+  data:

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Configure and validate browser integrations for the Web2API gateway.">
+  <title>Web2API · Integration Lab</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <section id="login" class="login" hidden>
+    <form id="login-form" class="login-card">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <h1>Sign in to Web2API</h1>
+      <label for="password">Administrator password</label>
+      <div class="password-row"><input id="password" type="password" autocomplete="current-password" required><button type="button" id="show-password">Show</button></div>
+      <button class="primary" type="submit">Sign in</button>
+      <p class="notice error" id="login-error" role="alert" hidden></p>
+    </form>
+  </section>
+  <div id="shell" hidden>
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><strong>Web2API</strong></div>
+      <span class="header-description">Browser integrations &amp; API gateway</span>
+      <button id="theme" class="quiet" type="button" aria-label="Toggle color theme">◐ <span>Theme</span></button>
+    </header>
+    <div class="layout">
+      <aside class="sidebar">
+        <nav id="nav" aria-label="Main navigation">
+          <button data-view="overview"><span aria-hidden="true">◫</span>Overview</button>
+          <button data-view="lab" aria-current="page"><span aria-hidden="true">▷</span>Integration Lab</button>
+          <button data-view="websites"><span aria-hidden="true">◈</span>Websites</button>
+          <button data-view="models"><span aria-hidden="true">◇</span>Models</button>
+          <button data-view="sessions"><span aria-hidden="true">▤</span>Sessions</button>
+          <button data-view="scripts"><span aria-hidden="true">⌘</span>Scripts</button>
+          <button data-view="keys"><span aria-hidden="true">⊞</span>API Management</button>
+          <button data-view="performance"><span aria-hidden="true">▥</span>Performance</button>
+          <button data-view="diagnostics"><span aria-hidden="true">⊙</span>Diagnostics</button>
+          <button data-view="logs"><span aria-hidden="true">≡</span>Logs</button>
+          <button data-view="settings"><span aria-hidden="true">⚙</span>Settings</button>
+        </nav>
+        <button id="logout" class="logout quiet"><span aria-hidden="true">↪</span> Sign out</button>
+      </aside>
+      <main>
+        <div class="page-title"><h1 id="page-title">Integration Lab</h1><p id="page-description">Open an authorized website, configure its adapter, and verify the integration.</p></div>
+        <section id="workspace" class="workspace" aria-label="Browser integration workspace">
+          <section class="panel browser" id="browser-panel">
+            <div class="panel-head"><span class="panel-icon" aria-hidden="true">◎</span><h2>Web</h2><p>Live Chromium workspace</p><button id="fullscreen" class="quiet push" aria-label="Fullscreen browser" title="Fullscreen browser">⛶</button></div>
+            <div class="browser-inset">
+              <div id="tabs" class="browser-tabs" hidden></div>
+              <form id="address-form" class="toolbar">
+                <button type="button" class="quiet" data-action="back" title="Go back" aria-label="Go back">←</button>
+                <button type="button" class="quiet" data-action="forward" title="Go forward" aria-label="Go forward">→</button>
+                <button type="button" class="quiet" data-action="reload" title="Reload" aria-label="Reload">⟳</button>
+                <input id="address" type="url" required placeholder="https://your-authorized-site.example" aria-label="Website URL">
+                <button type="submit" class="secondary">Open</button>
+              </form>
+              <div id="preview" class="preview" tabindex="0" aria-label="Interactive Chromium preview">
+                <div id="welcome" class="browser-empty">
+                  <div class="empty-icon" aria-hidden="true">◎</div>
+                  <h3>Open a website to get started</h3>
+                  <p>Enter the URL above. The page you open here is the same page used for adapter validation.</p>
+                  <button type="button" id="focus-address" class="secondary">Enter a URL</button>
+                </div>
+                <img id="frame" alt="Live browser contents" draggable="false" hidden>
+              </div>
+              <div id="browser-dialog" class="inline-tools" hidden><span id="dialog-message"></span><input id="dialog-value" aria-label="Prompt value" placeholder="Prompt value" hidden><button id="dialog-accept">Accept</button><button id="dialog-dismiss">Dismiss</button></div>
+              <div id="inspector-result" class="inline-tools" hidden><code id="selector-value"></code><button id="copy-selector">Copy</button></div>
+            </div>
+          </section>
+          <section class="panel status">
+            <div class="panel-head"><span class="panel-icon" aria-hidden="true">✓</span><div><h2>Status</h2><p>Validation checks for the current site</p></div></div>
+            <ul id="checks" class="checks"></ul>
+            <button type="button" id="prompt" class="prompt-action"><span aria-hidden="true">▣</span><span><strong>Copy repair prompt</strong><small>Include adapter selectors and validation results.</small></span><span class="copy-label">Copy</span></button>
+            <button id="approve" class="primary add-site" disabled>＋ Add Website</button>
+            <p id="approval-note" class="notice" role="status">Complete all checks to add this website.</p>
+          </section>
+          <section class="panel editor">
+            <div class="panel-head"><span class="panel-icon" aria-hidden="true">‹/›</span><div><h2>Adapter</h2><p>Configure how Playwright interacts with this site</p></div>
+              <div class="editor-actions push"><button id="validate" class="primary">▷ Validate</button><button id="stop" hidden>Stop</button><button id="discover" title="Suggest visible DOM selectors">Discover</button><button id="inspect" aria-pressed="false">Inspect</button></div>
+            </div>
+            <div class="code-frame"><div class="code-tab"><span>JSON</span> adapter.json <button id="format" class="quiet push">Format</button></div>
+              <div class="code-area"><pre id="line-numbers" aria-hidden="true"></pre><textarea id="adapter" aria-label="Declarative adapter JSON" spellcheck="false" wrap="off"></textarea></div>
+            </div>
+          </section>
+          <section class="panel session">
+            <div class="panel-head"><span class="panel-icon" aria-hidden="true">▤</span><div><h2>Session</h2><p>Cookies and encrypted browser storage</p></div></div>
+            <div class="session-stats"><div><span>◌</span><small>Cookies</small><strong id="cookie-count">—</strong></div><div><span>▣</span><small>Session state</small><strong id="session-state">Idle</strong></div><div><span>‹/›</span><small>Adapter</small><strong id="script-state">Draft</strong></div></div>
+            <p class="notice">Approve a validated website to save its browser session and register its model with the API.</p>
+          </section>
+          <section class="panel console">
+            <div class="panel-head"><span class="panel-icon" aria-hidden="true">›_</span><h2>Console</h2><button id="clear-console" class="quiet push">Clear</button></div>
+            <div id="console" class="console-body" role="log">Open a website to begin.</div>
+          </section>
+        </section>
+        <section id="admin-view" hidden aria-labelledby="page-title"></section>
+      </main>
+    </div>
+    <footer id="statusbar" class="statusbar" aria-label="Service status"></footer>
+  </div>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
