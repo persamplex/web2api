@@ -825,5 +825,5 @@ whenClicked('logout', async () => {
 });
 request('me').then(value => showShell(value.csrf)).catch(showLogin);
 setInterval(() => { void pollLab().catch(error => { if (csrf) log(error.message); }); }, 850);
-setInterval(() => { void pollFrame().catch(error => log(error.message)); }, 370);
+setInterval(() => { void pollFrame().catch(error => log(error.message)); }, 600);
 setInterval(() => { void refreshHealth(); }, 5000);

@@ -167,7 +167,7 @@ export function gateway({ store, config, engine, queue }) {
         signal.throwIfAborted();
         trace('api.dequeued', { duration_ms: Math.round(performance.now() - started), queue_depth: queue.pending.length });
         const adapter = JSON.parse(row.adapter);
-        const context = await timed(trace, 'browser_context', () => engine.context(adapter.url, adapter.origins, config.unseal(row.session), trace));
+        const context = await timed(trace, 'browser_context', () => engine.context(config.unseal(row.session), trace));
         const stop = () => { void context.close().catch(error => console.error('Browser close:', error.name)); };
         signal.addEventListener('abort', stop, { once: true });
         try {

@@ -278,18 +278,18 @@ export async function createApp(config = configuration()) {
             invalidate(existing);
             existing.trace = trace;
             const result = await existing.page.goto(target.href, { waitUntil: 'domcontentloaded' });
-            if (!result?.ok() || webURL(existing.page.url()).origin !== target.origin) throw bad('Target returned an HTTP error or redirected outside the selected origin', 502);
+            if (!result) throw bad('Target did not return a browser document', 502);
             return send(200, pack(existing));
           }
           await closeLab(existing);
           session.lab = undefined;
-          context = await timed(trace, 'browser_context', () => engine.context(target.href, allowed, saved ? config.unseal(saved.session) : undefined,
+          context = await timed(trace, 'browser_context', () => engine.context(saved ? config.unseal(saved.session) : undefined,
             (...event) => (lab?.trace || trace)(...event)));
           lab = { context, allowed, origin: target.origin, results: freshChecks(), trace, websiteId: saved?.id, version };
           context.on('page', page => { void setupPage(lab, page); });
           lab.page = await engine.page(context);
           const result = await lab.page.goto(target.href, { waitUntil: 'domcontentloaded' });
-          if (!result?.ok() || webURL(lab.page.url()).origin !== target.origin) throw bad('Target returned an HTTP error or redirected outside the selected origin', 502);
+          if (!result) throw bad('Target did not return a browser document', 502);
           lab.cookies = (await context.cookies()).length;
           if (!sessions.has(digest(token))) throw bad('Session ended', 401);
           session.lab = lab;

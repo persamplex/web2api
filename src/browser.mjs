@@ -72,21 +72,20 @@ export class BrowserEngine {
     }).finally(() => { this.opening = undefined; });
     return this.opening;
   }
-  async context(url, allowed = [], storageState, trace = () => {}) {
+  async context(storageState, trace = () => {}) {
     if (this.active >= this.config.maxContexts) throw new Error('Browser context limit reached');
     this.active++;
     let context, proxy;
     try {
-      const expected = new Set([webURL(url).origin, ...allowed.map(value => webURL(value).origin)]);
       const browser = this.browser?.isConnected() ? this.browser : await this.start();
-      proxy = await browserProxy(this.config, expected, trace);
+      proxy = await browserProxy(this.config, trace);
       context = await browser.newContext({
         proxy: { server: proxy.url, bypass: '<-loopback>' },
         viewport: { width: 1000, height: 600 }, storageState, serviceWorkers: 'block', acceptDownloads: false
       });
       await context.route('**/*', route => {
         let permit = false;
-        try { permit = expected.has(webURL(route.request().url()).origin); } catch { /* non-web request */ }
+        try { webURL(route.request().url()); permit = true; } catch { /* non-web request */ }
         return permit ? route.continue() : route.abort('blockedbyclient');
       });
       await context.routeWebSocket('**/*', socket => socket.close({ code: 1008, reason: 'WebSocket unavailable for this context' }));
@@ -308,10 +307,9 @@ export async function validate(engine, page, adapter, signal, report, trace) {
       throw new Error(message);
     }
   };
-  if (webURL(page.url()).origin !== webURL(adapter.url).origin) throw new Error('Open the adapter origin in the browser first');
   await step('navigate', async () => {
     const result = page.url() === adapter.url ? await page.reload({ waitUntil: 'domcontentloaded' }) : await page.goto(adapter.url, { waitUntil: 'domcontentloaded' });
-    if (!result?.ok() || webURL(page.url()).origin !== webURL(adapter.url).origin) throw new Error('Navigation did not load the expected origin');
+    if (!result) throw new Error('Navigation did not return a document');
   });
   await step('model', async () => {
     const discovery = await discoverModels(page, adapter.selectors);
@@ -348,7 +346,7 @@ export async function validate(engine, page, adapter, signal, report, trace) {
   }
   const session = await step('session', async () => {
     const state = await page.context().storageState({ indexedDB: true });
-    const restored = await engine.context(adapter.url, adapter.origins, state, trace);
+    const restored = await engine.context(state, trace);
     try {
       const verification = await engine.page(restored);
       const result = await verification.goto(adapter.url, { waitUntil: 'domcontentloaded' });

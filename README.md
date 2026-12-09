@@ -21,7 +21,7 @@ The `data` volume contains the SQLite database and encryption key. Back up the v
 3. Edit the adapter JSON and select **Validate**. Wait for navigation, model, input, sending, new conversation, response, delta, and session restoration checks to finish.
 4. Select **Add Website** after all required checks pass. Create a bearer token in **API Management**.
 
-The adapter uses CSS selectors only. It has no executable JavaScript, filesystem, or shell capability. The adapter's `origins` array may include the exact HTTPS origins of supporting assets or sign-in services. Enter this list before opening the browser. The browser network proxy checks every destination against the context allowlist and connects to an explicitly resolved IP. A separate `PRIVATE_BROWSER_ORIGINS` process setting is necessary for exact private-network origins, including local test fixtures.
+The adapter uses CSS selectors only. It has no executable JavaScript, filesystem, or shell capability. The adapter's `origins` array may include the exact HTTPS origins of supporting assets or sign-in services. The interactive Browser Lab can navigate to any HTTP or HTTPS website and follow redirects across public origins. Its network proxy resolves each destination and connects directly to the selected public IP, so redirects cannot be used to reach loopback, private, or link-local addresses. Exact private-network origins require the explicit `PRIVATE_BROWSER_ORIGINS` process setting. The app's own administration listener remains blocked from Chromium.
 
 ```json
 {
@@ -97,18 +97,6 @@ docker compose logs --no-log-prefix --since 2h web2api | grep -F "$WEB2API_REQUE
 ```
 
 Use the published host port if `WEB2API_PORT` is set. `/health` indicates that the HTTP service is alive. `/ready` also requires a connected Chromium process.
-
-### Chromium sandbox blocked by AppArmor
-
-If `/health` is 200, `/ready` is 503, and `browser.startup_failed` reports `sandbox_denied`, check the host's Linux audit log. Run these read-only commands on the Docker host with the required journal access.
-
-```bash
-docker compose logs --since 15m web2api | grep -F browser.startup_failed
-docker info --format '{{json .SecurityOptions}}'
-sudo journalctl -k --since '15 minutes ago' --no-pager | grep -E 'apparmor=.*DENIED.*userns_create'
-```
-
-A denial for `userns_create` under `docker-default` means the host profile blocked a user namespace Chromium needs for its sandbox. Hand the audit entry to the host administrator to review a service-specific [AppArmor profile for Docker](https://docs.docker.com/engine/security/apparmor/). Keep Chromium's sandbox and the Compose seccomp profile enabled. Once the approved host configuration is active, verify `/ready`, the running container's profile, and access to a trace created before a container recreation.
 
 | Symptom | Events to inspect | What to check |
 | --- | --- | --- |
