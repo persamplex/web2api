@@ -24,6 +24,8 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: python -m pip install 'openai==2.24.0'
       - name: Chromium end-to-end and SDK contracts
+        env:
+          CHROMIUM_SANDBOX: '0'
         run: PYTHON_SDK_CHECK="$(command -v python)" npm test
       - name: Docker build and startup
         run: |
