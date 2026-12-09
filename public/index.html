@@ -78,10 +78,10 @@
           </section>
           <section class="panel editor">
             <div class="panel-head"><span class="panel-icon" aria-hidden="true">‹/›</span><div><h2>Adapter</h2><p>Configure how Playwright interacts with this site</p></div>
-              <div class="editor-actions push"><button id="validate" class="primary">▷ Validate</button><button id="stop" hidden>Stop</button><button id="discover" title="Suggest visible DOM selectors">Discover</button><button id="inspect" aria-pressed="false">Inspect</button></div>
+              <div class="editor-actions push"><button id="validate" class="primary">▷ Validate</button><button id="stop" hidden>Stop</button><button id="discover" title="Suggest visible DOM selectors">Discover selectors</button><button id="inspect" aria-pressed="false">Inspect</button></div>
             </div>
-            <div class="code-frame"><div class="code-tab"><span>JSON</span> adapter.json <button id="format" class="quiet push">Format</button></div>
-              <div class="code-area"><pre id="line-numbers" aria-hidden="true"></pre><textarea id="adapter" aria-label="Declarative adapter JSON" spellcheck="false" wrap="off"></textarea></div>
+            <div class="code-frame"><div class="code-tab"><span>JSON</span> adapter.json <button id="discover-models" class="quiet push">Discover models</button><button id="format" class="quiet">Format</button></div>
+              <div class="code-area"><pre id="line-numbers" aria-hidden="true"></pre><textarea id="adapter" aria-label="Declarative adapter JSON" spellcheck="false" wrap="off"></textarea></div><div id="monaco-editor" class="monaco-host" hidden></div>
             </div>
           </section>
           <section class="panel session">
@@ -90,7 +90,7 @@
             <p class="notice">Approve a validated website to save its browser session and register its model with the API.</p>
           </section>
           <section class="panel console">
-            <div class="panel-head"><span class="panel-icon" aria-hidden="true">›_</span><h2>Console</h2><button id="clear-console" class="quiet push">Clear</button></div>
+            <div class="panel-head"><span class="panel-icon" aria-hidden="true">›_</span><h2>Console</h2><button id="view-trace" class="quiet push" hidden>View validation trace</button><button id="clear-console" class="quiet">Clear</button></div>
             <div id="console" class="console-body" role="log">Open a website to begin.</div>
           </section>
         </section>
@@ -99,6 +99,7 @@
     </div>
     <footer id="statusbar" class="statusbar" aria-label="Service status"></footer>
   </div>
+  <dialog id="detail-dialog"><form method="dialog" class="dialog-head"><h2 id="detail-title"></h2><button aria-label="Close dialog">Close</button></form><div id="detail-body"></div></dialog>
   <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>

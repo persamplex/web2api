@@ -21,6 +21,8 @@ export function configuration() {
   if (!password?.trim()) throw new Error('ADMIN_PASSWORD is required');
   const publicURL = process.env.PUBLIC_BASE_URL ? webURL(process.env.PUBLIC_BASE_URL) : null;
   if (publicURL && (publicURL.pathname !== '/' || publicURL.search || publicURL.hash)) throw new Error('PUBLIC_BASE_URL must be an origin');
+  const logLevel = process.env.LOG_LEVEL || 'info';
+  if (!['debug', 'info', 'warn', 'error'].includes(logLevel)) throw new Error('LOG_LEVEL must be debug, info, warn, or error');
   const dir = resolve(process.env.DATA_DIR ?? './data');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, 'secret.key');
@@ -39,7 +41,9 @@ export function configuration() {
   const sessionSecret = derive('web2api-session', process.env.SESSION_SECRET || root);
   const adminHash = scryptSync(password, sessionSecret, 32);
   return {
-    dir, publicURL, apiSecret,
+    dir, publicURL, apiSecret, logLevel,
+    logRetention: integer('LOG_RETENTION_DAYS', 14, 1, 90),
+    metricsRetention: integer('METRICS_RETENTION_DAYS', 30, 1, 90),
     host: process.env.HOST ?? '0.0.0.0',
     port: integer('PORT', 8080, 0, 65535),
     timeout: integer('REQUEST_TIMEOUT_MS', 45000, 1000, 180000),

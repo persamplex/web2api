@@ -3,9 +3,10 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { configuration, webURL } from './config.mjs';
-import { BrowserEngine, adapterFrom, checks, inspect, validate } from './browser.mjs';
+import { BrowserEngine, adapterFrom, checks, discoverModels, inspect, validate } from './browser.mjs';
 import { database } from './store.mjs';
 import { gateway, HttpError, Queue } from './api.mjs';
+import { browserFailure, telemetry, timed } from './observability.mjs';
 
 const secrets = () => randomBytes(32).toString('base64url');
 const freshChecks = () => Object.fromEntries(checks.map(([id, label]) => [id, { id, label, state: 'Pending' }]));
@@ -14,6 +15,8 @@ const bad = (message, status = 400) => new HttpError(status, message);
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html']], ['/app.js', ['app.js', 'text/javascript']], ['/styles.css', ['styles.css', 'text/css']]
 ]);
+const vendorAssets = new Set(['/assets/monaco.js', '/assets/monaco.css', '/assets/editor.worker.js', '/assets/json.worker.js']);
+const built = fileURLToPath(new URL('../dist/public/', import.meta.url));
 const dir = fileURLToPath(new URL('../public/', import.meta.url));
 
 async function bodyOf(req) {
@@ -52,6 +55,7 @@ function limiter(limit, duration) {
 
 export async function createApp(config = configuration()) {
   const store = database(config.dir);
+  const diagnostic = telemetry(store, config);
   const engine = new BrowserEngine(config);
   const queue = new Queue(Math.min(config.concurrent, config.maxContexts - 1), config.queue);
   const api = gateway({ store, config, engine, queue });
@@ -59,7 +63,9 @@ export async function createApp(config = configuration()) {
   const loginRate = limiter(8, 60000);
   const apiRate = limiter(60, 60000);
   const digest = value => createHmac('sha256', config.apiSecret).update(value).digest('hex');
-  let sampleAt = performance.now(), cpuAt = process.cpuUsage(), cpuPercent = 0;
+  let sampleAt = performance.now(), cpuAt = process.cpuUsage(), cpuPercent = 0, persistedAt = 0;
+  const validationJobs = new Set();
+  store.sample(Date.now(), 0, process.memoryUsage.rss(), 0, 0, 0);
   async function closeLab(lab) {
     lab?.job?.abort();
     await lab?.context.close();
@@ -72,6 +78,7 @@ export async function createApp(config = configuration()) {
     if (!lab) return { url: null, tabs: [], checks: Object.values(freshChecks()), cookies: 0 };
     if (lab.approval && lab.approval.expires <= Date.now()) invalidate(lab);
     return {
+      requestId: lab.requestId, websiteId: lab.websiteId, version: lab.version,
       url: lab.page.url(), checks: Object.values(lab.results), cookies: lab.cookies ?? 0,
       approved: Boolean(lab.approval), busy: Boolean(lab.job || lab.working), error: lab.error ?? '', dialog: lab.dialog?.type() ?? null,
       tabs: lab.context.pages().map(page => ({ url: page.url(), active: page === lab.page }))
@@ -97,23 +104,53 @@ export async function createApp(config = configuration()) {
     cpuPercent = Math.round((diff.user + diff.system) / (now - sampleAt)) / 10;
     sampleAt = now;
     cpuAt = process.cpuUsage();
-    store.prune(Date.now() - config.retention * 86400000);
+    if (Date.now() - persistedAt >= 60000) {
+      persistedAt = Date.now();
+      try {
+        store.sample(persistedAt, cpuPercent, process.memoryUsage.rss(), engine.active, queue.running, queue.pending.length);
+        store.prune(persistedAt - config.retention * 86400000, persistedAt - config.logRetention * 86400000,
+          persistedAt - config.metricsRetention * 86400000);
+      } catch (error) {
+        diagnostic.emit('error', 'metrics.persistence_failed', null, { error_type: error.name });
+      }
+    }
   }, 10000).unref();
 
   const server = http.createServer({ requestTimeout: 20000, maxHeaderSize: 16384 }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     const send = (status, data, type = 'application/json') => {
       if (res.destroyed) return;
       res.writeHead(status, { 'Content-Type': type + '; charset=utf-8' });
       res.end(type === 'application/json' ? JSON.stringify(data) : data);
     };
     const method = req.method;
-    let path;
+    let url;
+    try { url = new URL(req.url, 'http://web2api.invalid'); }
+    catch { url = new URL('/invalid', 'http://web2api.invalid'); }
+    const path = url.pathname;
+    const { id: requestId, trace } = diagnostic.request(req, res, path);
     try {
-      path = new URL(req.url, 'http://web2api.invalid').pathname;
+      if (method === 'GET' && vendorAssets.has(path)) {
+        const file = path.slice(1);
+        const asset = name => readFile(dir + name).catch(error => {
+          if (error.code === 'ENOENT') return readFile(built + name);
+          throw error;
+        }).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+          return null;
+        });
+        res.setHeader('Vary', 'Accept-Encoding');
+        const gzip = req.headers['accept-encoding']?.split(',').some(value => /^gzip(?:\s*;\s*q=(?!0(?:\.0*)?$)[\d.]+)?$/i.test(value.trim()));
+        const compressed = gzip ? await asset(file + '.gz') : null;
+        const data = compressed || await asset(file);
+        if (!data) throw bad('Editor bundle unavailable', 404);
+        if (compressed) res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Cache-Control', 'no-cache');
+        return send(200, data, path.endsWith('.css') ? 'text/css' : 'text/javascript');
+      }
       if (method === 'GET' && staticFiles.has(path)) {
         const [file, type] = staticFiles.get(path);
         return send(200, await readFile(dir + file), type);
@@ -126,9 +163,13 @@ export async function createApp(config = configuration()) {
       if (path.startsWith('/v1/')) {
         const token = (req.headers.authorization ?? '').match(/^Bearer (w2a_[A-Za-z0-9_-]{43})$/)?.[1];
         const key = token && store.key(digest(token));
-        if (!key) throw new HttpError(401, 'Invalid API key', 'invalid_api_key');
+        if (!key) {
+          trace('auth.denied', { reason: 'invalid_api_key' }, 'warn');
+          throw new HttpError(401, 'Invalid API key', 'invalid_api_key');
+        }
+        trace('auth.accepted', { reason: 'api_key' });
         if (!apiRate(key.id)) throw new HttpError(429, 'API key rate limit exceeded', 'rate_limit_exceeded');
-        return await api({ path, method, owner: key.id, body: method === 'POST' ? await bodyOf(req) : null, res, send });
+        return await api({ path, method, owner: key.id, body: method === 'POST' ? await bodyOf(req) : null, res, send, trace });
       }
       if (!path.startsWith('/admin/')) throw bad('Route not found', 404);
       const origin = config.publicURL?.origin ?? 'http://' + req.headers.host;
@@ -166,13 +207,36 @@ export async function createApp(config = configuration()) {
       }
       if (path === '/admin/me' && method === 'GET') return send(200, { csrf: session.csrf });
       if (path === '/admin/health' && method === 'GET') return send(200, {
-        version: '0.1.0', healthy: true, chromium: Boolean(engine.browser?.isConnected()), contexts: engine.active,
+        version: '0.2.0', healthy: true, chromium: Boolean(engine.browser?.isConnected()), contexts: engine.active,
         tasks: queue.running, queued: queue.pending.length, cpu: cpuPercent, ram: process.memoryUsage.rss(), uptime: process.uptime(), baseURL: origin + '/v1'
       });
       if (path === '/admin/events' && method === 'GET') return send(200, store.events());
+      if (path === '/admin/logs' && method === 'GET') {
+        const requestId = url.searchParams.get('request_id');
+        const level = url.searchParams.get('level');
+        const cursor = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : null;
+        if (requestId && !/^[0-9a-f-]{36}$/.test(requestId) ||
+            level && !['debug', 'info', 'warn', 'error'].includes(level) ||
+            cursor !== null && (!Number.isSafeInteger(cursor) || cursor <= 0)) throw bad('Invalid log filter');
+        const items = store.logs({ requestId, level, cursor, trace: Boolean(requestId) });
+        const limit = requestId ? 299 : 100;
+        return send(200, { data: items.slice(0, limit), next: items.length > limit ? items[limit - 1].id : null });
+      }
+      if (path === '/admin/metrics' && method === 'GET') {
+        const range = ({ '1h': [3600000, 60000], '24h': [86400000, 300000], '7d': [604800000, 1800000] })[url.searchParams.get('range') || '24h'];
+        if (!Array.isArray(range)) throw bad('Choose 1h, 24h or 7d');
+        return send(200, store.samples(Date.now() - range[0], range[1]));
+      }
       if (path === '/admin/websites' && method === 'GET') return send(200, store.websites().map(row => ({
-        ...row, adapter: JSON.parse(row.adapter), validation: JSON.parse(row.validation)
+        ...row, adapter: JSON.parse(row.adapter), validation: JSON.parse(row.validation), version: store.version(row.id)
       })));
+      const versionsMatch = path.match(/^\/admin\/websites\/([0-9a-f-]{36})\/versions$/);
+      if (versionsMatch && method === 'GET') {
+        if (!store.websiteById(versionsMatch[1])) throw bad('Website missing', 404);
+        return send(200, store.versions(versionsMatch[1]).map(row => ({
+          ...row, adapter: JSON.parse(row.adapter), validation: JSON.parse(row.validation)
+        })));
+      }
       if (path.startsWith('/admin/websites/') && method === 'DELETE') {
         const id = path.split('/').at(-1);
         if (!store.removeWebsite(id)) throw bad('Website missing', 404);
@@ -195,26 +259,33 @@ export async function createApp(config = configuration()) {
         return send(200, { revoked: true });
       }
       if (path === '/admin/lab' && method === 'GET') return send(200, pack(session.lab?.page.isClosed() ? undefined : session.lab));
-      if (path === '/admin/lab/open' && method === 'POST') {
+      if (['/admin/lab/open', '/admin/lab/load'].includes(path) && method === 'POST') {
         if (session.opening || session.lab?.working || session.lab?.job) throw bad('Another browser operation is running', 409);
-        const { url, origins = [] } = await bodyOf(req);
+        const payload = await bodyOf(req);
+        const saved = path.endsWith('/load') && store.websiteById(payload.id ?? '');
+        if (path.endsWith('/load') && !saved) throw bad('Website missing', 404);
+        const version = saved ? store.version(saved.id) : null;
+        const source = saved ? JSON.parse(saved.adapter) : payload;
+        const { url, origins = [] } = source;
         const target = webURL(url);
         if (!Array.isArray(origins) || origins.length > 16) throw bad('Supply up to 16 supporting origins');
         const allowed = [...new Set(origins.map(value => webURL(value).origin))].sort();
         session.opening = true;
-        let context;
+        let context, lab;
         try {
           const existing = session.lab;
-          if (existing && existing.origin === target.origin && JSON.stringify(existing.allowed) === JSON.stringify(allowed) && !existing.page.isClosed()) {
+          if (!saved && existing && existing.origin === target.origin && JSON.stringify(existing.allowed) === JSON.stringify(allowed) && !existing.page.isClosed()) {
             invalidate(existing);
+            existing.trace = trace;
             const result = await existing.page.goto(target.href, { waitUntil: 'domcontentloaded' });
             if (!result?.ok() || webURL(existing.page.url()).origin !== target.origin) throw bad('Target returned an HTTP error or redirected outside the selected origin', 502);
             return send(200, pack(existing));
           }
           await closeLab(existing);
           session.lab = undefined;
-          context = await engine.context(target.href, allowed);
-          const lab = { context, allowed, origin: target.origin, results: freshChecks() };
+          context = await timed(trace, 'browser_context', () => engine.context(target.href, allowed, saved ? config.unseal(saved.session) : undefined,
+            (...event) => (lab?.trace || trace)(...event)));
+          lab = { context, allowed, origin: target.origin, results: freshChecks(), trace, websiteId: saved?.id, version };
           context.on('page', page => { void setupPage(lab, page); });
           lab.page = await engine.page(context);
           const result = await lab.page.goto(target.href, { waitUntil: 'domcontentloaded' });
@@ -222,7 +293,7 @@ export async function createApp(config = configuration()) {
           lab.cookies = (await context.cookies()).length;
           if (!sessions.has(digest(token))) throw bad('Session ended', 401);
           session.lab = lab;
-          return send(200, pack(lab));
+          return send(200, { ...pack(lab), adapter: saved ? source : undefined });
         } catch (error) {
           await context?.close();
           if (error instanceof HttpError) throw error;
@@ -259,11 +330,29 @@ export async function createApp(config = configuration()) {
         return send(200, pack(lab));
       }
       if (path === '/admin/lab/discover' && method === 'GET') return send(200, await inspect(lab.page));
+      if (path === '/admin/lab/models' && method === 'POST') {
+        if (lab.working || lab.job || session.opening) throw bad('Another browser operation is running', 409);
+        const { selectors } = await bodyOf(req);
+        if (!selectors || typeof selectors.model !== 'string' || !selectors.model.trim() ||
+            ['model', 'modelMenu', 'modelOption'].some(key => selectors[key] && (typeof selectors[key] !== 'string' || selectors[key].length > 500)) ||
+            Boolean(selectors.modelMenu) !== Boolean(selectors.modelOption)) throw bad('Supply a model selector and, for custom menus, both menu selectors');
+        lab.working = true;
+        lab.trace = trace;
+        invalidate(lab);
+        try {
+          const result = await timed(trace, 'discover_models', () => discoverModels(lab.page, selectors));
+          trace('models.discovered', { models: result.labels.length });
+          return send(200, result);
+        } catch {
+          throw bad('Model discovery failed. Check the current-model and option selectors.', 422);
+        } finally { lab.working = false; }
+      }
       if (lab.working || lab.job || session.opening) throw bad('Another browser operation is running', 409);
       if (path === '/admin/lab/action' && method === 'POST') {
         const body = await bodyOf(req);
         const { action, x, y, value } = body;
         lab.working = true;
+        lab.trace = trace;
         try {
           const point = [x, y].every(Number.isFinite) && x >= 0 && x <= 1000 && y >= 0 && y <= 600;
           if (action === 'inspect' && point) return send(200, await inspect(lab.page, { x, y }));
@@ -294,49 +383,75 @@ export async function createApp(config = configuration()) {
           try {
             const approval = lab.approval;
             if (!approval || approval.expires <= Date.now() || approval.hash !== fingerprint(adapter) ||
-                checks.some(([id]) => lab.results[id].state !== 'Passed')) throw bad('Complete all checks for this exact adapter first', 409);
-            if (store.website(adapter.model)) throw bad('A website already registers that model ID', 409);
+                Object.values(lab.results).some(result => result.state !== 'Passed')) throw bad('Complete all checks for this exact adapter first', 409);
+            for (const id of [adapter.model, ...adapter.models.map(model => model.id)]) {
+              const existing = store.website(id);
+              if (existing && existing.id !== lab.websiteId) throw bad('A website already registers that model ID', 409);
+            }
             const currentSession = await lab.context.storageState({ indexedDB: true });
             if (approval.sessionHash !== fingerprint(currentSession)) {
               invalidate(lab);
               throw bad('Browser storage changed. Run validation again.', 409);
             }
-            const id = randomUUID();
-            store.addWebsite(id, adapter.model, adapter, approval.session, Object.values(lab.results));
+            const id = lab.websiteId || randomUUID();
+            if (lab.websiteId && !store.websiteById(lab.websiteId)) throw bad('Website was removed during editing', 409);
+            let version;
+            try {
+              version = store.saveWebsite(id, adapter, approval.session, Object.values(lab.results), lab.version);
+            } catch (error) {
+              if (error.conflict || String(error.code).includes('CONSTRAINT')) throw bad('Reload the website before approving another version', 409);
+              throw error;
+            }
+            lab.websiteId = id;
+            lab.version = version;
+            trace('website.approved', { models: adapter.models.length + 1 });
             invalidate(lab);
             store.event('website.approve', 'passed', null, id);
-            return send(201, { id, model: adapter.model });
+            return send(201, { id, model: adapter.model, version });
           } finally { lab.working = false; }
         }
         lab.approval = undefined;
         lab.results = freshChecks();
+        adapter.models.forEach((model, index) => {
+          const id = 'model_' + (index + 2);
+          lab.results[id] = { id, label: 'Model · ' + model.label, state: 'Pending' };
+        });
         lab.error = '';
         const job = new AbortController();
         lab.job = job;
+        lab.trace = trace;
+        lab.requestId = requestId;
+        trace('validation.started');
         const signal = AbortSignal.any([job.signal, AbortSignal.timeout(config.timeout)]);
-        void (async () => {
+        const task = (async () => {
           try {
             const validated = await validate(engine, lab.page, adapter, signal, result => {
               lab.results[result.id] = { ...lab.results[result.id], ...result };
               if (Number.isFinite(result.ms)) store.event('validation.' + result.id, result.state.toLowerCase(), result.ms);
-            });
+              trace('validation.check', { check: result.id, outcome: result.state.toLowerCase(), duration_ms: result.ms },
+                result.state === 'Failed' ? 'warn' : 'info');
+            }, trace);
             signal.throwIfAborted();
             const current = await lab.context.storageState({ indexedDB: true });
             if (fingerprint(current) !== fingerprint(validated.session)) throw new Error('Website storage changed during validation. Selectors passed, but the saved session must also match.');
             lab.cookies = validated.session.cookies.length;
             lab.approval = { hash: fingerprint(adapter), sessionHash: fingerprint(current), session: config.seal(validated.session), expires: Date.now() + 600000 };
+            trace('validation.completed', { outcome: 'passed' });
           } catch (error) {
+            trace('validation.failed', { error_type: error.name, reason: signal.aborted ? 'cancelled' : 'execution' }, 'warn');
             lab.error = signal.aborted ? 'Validation cancelled or timed out' : error.name === 'TimeoutError' ? 'A browser check timed out' : error.message.slice(0, 200);
             for (const state of Object.values(lab.results)) if (['Pending', 'Running'].includes(state.state)) state.state = signal.aborted ? 'Cancelled' : 'Blocked';
           } finally { lab.job = undefined; }
-        })().catch(error => console.error('Validation:', error.name));
+        })().catch(error => trace('validation.internal_error', { error_type: error.name }, 'error'));
+        validationJobs.add(task);
+        void task.finally(() => validationJobs.delete(task));
         return send(202, pack(lab));
       }
       throw bad('Route not found', 404);
     } catch (error) {
-      if (res.headersSent) { res.destroy(); return; }
+      if (res.headersSent) { trace('http.handler_interrupted', { error_type: error.name }, 'error'); res.destroy(); return; }
       const status = error instanceof HttpError ? error.status : error instanceof TypeError && (error.code === 'ERR_INVALID_URL' || error.code === 'ERR_INVALID_ARG_TYPE') ? 400 : 500;
-      if (status === 500) console.error('Request failed:', error.name);
+      trace('http.rejected', { status, reason: error instanceof HttpError ? error.code : 'handler_error', error_type: error.name }, status >= 500 ? 'error' : 'warn');
       const message = error instanceof HttpError ? error.message : status === 400 ? 'Invalid input' : 'Request could not be completed';
       send(status, { error: { message, type: status >= 500 ? 'server_error' : 'invalid_request_error', code: error.code ?? 'server_error', param: error.param ?? null } });
     }
@@ -346,7 +461,9 @@ export async function createApp(config = configuration()) {
     async start() {
       await new Promise((ok, reject) => server.once('error', reject).listen(config.port, config.host, ok));
       if (config.port === 0) config.port = server.address().port;
-      void engine.start().catch(error => console.error('Chromium startup:', error.name));
+      diagnostic.emit('info', 'service.started', null, { port: config.port });
+      void engine.start().then(() => diagnostic.emit('info', 'browser.ready')).catch(error =>
+        diagnostic.emit('error', 'browser.startup_failed', null, { error_type: error.name, reason: browserFailure(error) }));
       return server.address();
     },
     async close() {
@@ -355,6 +472,9 @@ export async function createApp(config = configuration()) {
       const closed = new Promise(ok => server.close(ok));
       await engine.close();
       await closed;
+      await Promise.allSettled(validationJobs);
+      diagnostic.emit('info', 'service.stopped');
+      diagnostic.close();
       store.close();
     }
   };

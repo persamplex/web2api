@@ -8,8 +8,10 @@ import { webURL } from './config.mjs';
 export const publicAddress = address => ipaddr.isValid(address) && ipaddr.process(address).range() === 'unicast';
 const portOf = url => Number(url.port || (url.protocol === 'https:' ? 443 : 80));
 
-export async function browserProxy(config, expected) {
+export async function browserProxy(config, expected, trace) {
   const sockets = new Set();
+  let blocks = 0;
+  const denied = phase => { if (++blocks <= 20) trace('browser.egress_denied', { phase }, 'warn'); };
   async function destination(url) {
     if (!expected.has(url.origin)) throw new Error('Origin outside the adapter allowlist');
     if (config.publicURL?.hostname === url.hostname) {
@@ -45,6 +47,7 @@ export async function browserProxy(config, expected) {
       response.on('close', () => { if (!response.writableFinished) upstream.destroy(); });
       request.pipe(upstream);
     } catch {
+      denied('http');
       response.writeHead(403).end();
     }
   });
@@ -66,6 +69,7 @@ export async function browserProxy(config, expected) {
         socket.pipe(upstream).pipe(socket);
       });
     } catch {
+      denied('connect');
       failed(socket);
     }
   });

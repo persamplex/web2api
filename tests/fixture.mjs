@@ -12,7 +12,7 @@ textarea{width:100%;height:78px;border:1px solid #cce0df;border-radius:12px;padd
 form>button{margin-top:7px;background:#067b6d;color:#fff;border-color:#067b6d}
 #messages:not(:empty){border-radius:8px;background:#e6f4f0;margin:0 0 15px;padding:11px 15px}
 article{white-space:pre-wrap}[data-role=assistant]{font-weight:650;margin-top:8px} main>button{float:right}
-</style><header><mark>R</mark><strong>Relay Chat</strong><span id="model" aria-label="Model">Relay Echo</span></header>
+</style><header><mark>R</mark><strong>Relay Chat</strong><label>Model <select id="model" aria-label="Model"><option>Relay Echo</option><option>Relay Plus</option></select></label></header>
 <main><button type="button" aria-label="New conversation" id="new">New conversation</button><h1>Relay Chat</h1>
 <p>Local integration fixture for message and streaming tests.</p>
 <div id="messages" role="log"></div><div id="generating" hidden aria-live="polite">Generating…</div>
@@ -35,7 +35,7 @@ document.querySelector('form').onsubmit = async event => {
   input.value = '';
   messages.append(message, answer);
   generating.hidden = false;
-  const chunks = ['Fixture', ' reply', ' received.'];
+  const chunks = [document.querySelector('#model').value === 'Relay Plus' ? 'Plus' : 'Fixture', ' reply', ' received.'];
   for (const chunk of chunks) {
     await new Promise(resolve => setTimeout(resolve, 270));
     answer.textContent += chunk;

@@ -1,19 +1,28 @@
 services:
   web2api:
     build: .
+    image: ${WEB2API_IMAGE:-web2api-local:0.2.0}
     init: true
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${WEB2API_PORT:-8080}:8080"
     environment:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       PRIVATE_BROWSER_ORIGINS: ${PRIVATE_BROWSER_ORIGINS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-14}
+      METRICS_RETENTION_DAYS: ${METRICS_RETENTION_DAYS:-30}
     volumes:
       - data:/data
     shm_size: 256mb
     security_opt:
       - seccomp:./docker/chromium-seccomp.json
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "5"
 
 volumes:
   data:

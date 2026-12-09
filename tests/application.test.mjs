@@ -92,7 +92,20 @@ test('browser integration, approval, SDK compatibility, isolation and persistenc
   let sdk = client(first.key);
   assert.equal((await sdk.models.list()).data[0].id, adapter.model);
   const messages = [{ role: 'user', content: 'hello' }];
-  const chat = await sdk.chat.completions.create({ model: adapter.model, messages });
+  const traced = await sdk.chat.completions.create({
+    model: adapter.model, messages: [{ role: 'user', content: 'sensitive-fixture-text-test' }]
+  }).withResponse();
+  const chat = traced.data;
+  const traceId = traced.response.headers.get('x-request-id');
+  assert.match(traceId, /^[0-9a-f-]{36}$/);
+  const trace = (await admin('logs?request_id=' + traceId)).body.data;
+  for (const stage of ['http.received', 'auth.accepted', 'api.queued', 'api.dequeued', 'browser.context_opened',
+    'operation.completed', 'api.first_output', 'api.generated', 'browser.context_closed', 'http.finished']) {
+    assert.ok(trace.some(event => event.stage === stage), 'Missing trace stage ' + stage);
+  }
+  assert.equal(JSON.stringify(trace).includes('sensitive-fixture-text-test'), false);
+  assert.equal(JSON.stringify(trace).includes(first.key), false);
+  assert.ok((await admin('metrics?range=1h')).body.length);
   assert.equal(chat.choices[0].message.content, 'Fixture reply received.');
   const stream = await sdk.chat.completions.create({ model: adapter.model, messages, stream: true });
   const chunks = [];
@@ -139,6 +152,28 @@ test('browser integration, approval, SDK compatibility, isolation and persistenc
   const newLogin = await admin('login', 'POST', { password: process.env.ADMIN_PASSWORD });
   cookie = newLogin.cookie.split(';')[0];
   csrf = newLogin.body.csrf;
+  const registered = (await admin('websites')).body[0];
+  assert.equal(registered.version, 1);
+  assert.equal((await admin('lab/load', 'POST', { id: registered.id })).status, 200);
+  const discovered = await admin('lab/models', 'POST', { selectors: adapter.selectors });
+  assert.deepEqual(discovered.body.labels, ['Relay Echo', 'Relay Plus']);
+  const revision = { ...adapter, models: [{ id: 'relay-plus', label: 'Relay Plus' }] };
+  assert.equal((await admin('lab/approve', 'POST', revision)).status, 409);
+  assert.equal((await admin('lab/validate', 'POST', revision)).status, 202);
+  const multiple = await until(async () => {
+    const { body } = await admin('lab');
+    return !body.busy && body;
+  });
+  assert.equal(multiple.approved, true, JSON.stringify(multiple));
+  assert.equal(multiple.checks.length, 11);
+  const updated = await admin('lab/approve', 'POST', revision);
+  assert.equal(updated.body.version, 2);
+  assert.equal(updated.body.id, registered.id);
+  const history = (await admin('websites/' + registered.id + '/versions')).body;
+  assert.deepEqual(history.map(entry => entry.version), [2, 1]);
+  assert.equal((await sdk.models.retrieve('relay-plus')).id, 'relay-plus');
+  assert.equal((await sdk.chat.completions.create({ model: 'relay-plus', messages })).choices[0].message.content,
+    'Plus reply received.');
   assert.equal((await admin('keys/' + second.id, 'DELETE')).status, 200);
   await assert.rejects(client(second.key).models.list(), { status: 401 });
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE || undefined, chromiumSandbox: process.env.CHROMIUM_SANDBOX !== '0' });
@@ -157,7 +192,18 @@ test('browser integration, approval, SDK compatibility, isolation and persistenc
     await page.locator('#address').fill(target.url);
     await page.getByRole('button', { name: 'Open', exact: true }).click();
     await page.locator('#frame').waitFor();
-    await page.locator('#adapter').fill(JSON.stringify({ ...adapter, model: 'relay-echo-preview' }, null, 2));
+    await page.locator('#monaco-editor .monaco-editor').waitFor();
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    const source = { ...adapter, model: 'relay-echo-preview' };
+    await page.evaluate(value => navigator.clipboard.writeText(JSON.stringify(value, null, 2)), source);
+    await page.locator('#monaco-editor textarea.inputarea').focus();
+    await page.keyboard.press('Control+a');
+    await page.keyboard.press('Control+v');
+    await until(async () => {
+      try { return JSON.parse(await page.locator('#adapter').inputValue()).model === source.model; }
+      catch { return false; }
+    });
+    assert.deepEqual(JSON.parse(await page.locator('#adapter').inputValue()), source);
     await page.getByRole('button', { name: 'Validate' }).click();
     await until(async () => await page.locator('#approve').isEnabled(), 15000);
     if (process.env.WEB2API_SCREENSHOT) {
@@ -165,8 +211,25 @@ test('browser integration, approval, SDK compatibility, isolation and persistenc
       await sleep(900);
       await page.screenshot({ path: process.env.WEB2API_SCREENSHOT, fullPage: true });
     }
+    await page.getByRole('button', { name: 'View validation trace', exact: true }).click();
+    await page.getByRole('heading', { name: 'Request timeline' }).waitFor();
+    await page.getByRole('button', { name: 'Close dialog' }).click();
+    await page.getByRole('button', { name: 'Scripts', exact: true }).click();
+    await page.getByRole('button', { name: 'Version history', exact: true }).click();
+    await page.getByRole('button', { name: 'Compare', exact: true }).last().click();
+    await page.locator('.diff-host .monaco-diff-editor').waitFor();
+    await page.getByRole('button', { name: 'Close dialog' }).click();
+    await page.getByRole('button', { name: 'Performance', exact: true }).click();
+    await page.getByRole('heading', { name: 'Server resident memory' }).waitFor();
     await page.getByRole('button', { name: 'Models', exact: true }).click();
     await page.getByRole('cell', { name: 'relay-echo', exact: true }).waitFor();
+    await page.getByRole('button', { name: 'API Management', exact: true }).click();
+    await page.getByRole('textbox', { name: 'Playground prompt' }).fill('Playground fixture');
+    await page.getByLabel('Playground API key').fill(first.key);
+    await page.getByRole('button', { name: 'Send request' }).click();
+    await page.getByText('Request completed', { exact: true }).waitFor();
+    assert.equal(await page.locator('.playground-output').textContent(), 'Fixture reply received.');
+    assert.equal(await page.getByLabel('Playground API key').inputValue(), '');
     await page.setViewportSize({ width: 390, height: 850 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.deepEqual(caught, []);

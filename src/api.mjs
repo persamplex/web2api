@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { generate } from './browser.mjs';
+import { generate, selectModel } from './browser.mjs';
 import { webURL } from './config.mjs';
+import { timed } from './observability.mjs';
 
 export class HttpError extends Error {
   constructor(status, message, code = 'invalid_request', param = null) {
@@ -96,13 +97,13 @@ export function gateway({ store, config, engine, queue }) {
   const cutoff = () => Date.now() - config.retention * 86400000;
   const modelObject = row => ({ id: row.model, object: 'model', created: Math.floor(row.created / 1000), owned_by: 'web2api' });
 
-  return async function api({ path, method, owner, body, res, send }) {
-    if (method === 'GET' && path === '/v1/models') return send(200, { object: 'list', data: store.websites().map(modelObject) });
+  return async function api({ path, method, owner, body, res, send, trace }) {
+    if (method === 'GET' && path === '/v1/models') return send(200, { object: 'list', data: store.models().map(modelObject) });
     let matched = path.match(/^\/v1\/models\/(.+)$/);
     if (method === 'GET' && matched) {
       const row = store.website(decodeURIComponent(matched[1]));
       if (!row) throw missing();
-      return send(200, modelObject(row));
+      return send(200, modelObject({ ...row, model: row.requested_model }));
     }
     matched = path.match(/^\/v1\/responses\/(resp_[a-f0-9]+)(\/input_items)?$/);
     if (matched) {
@@ -123,6 +124,7 @@ export function gateway({ store, config, engine, queue }) {
     const chat = path === '/v1/chat/completions';
     if (method !== 'POST' || !chat && path !== '/v1/responses') throw missing();
     const input = requestOptions(body, chat);
+    trace('api.validated', { format: chat ? 'chat' : 'responses' });
     const row = store.website(body.model);
     if (!row) throw new HttpError(404, 'Model was not found', 'model_not_found', 'model');
     const previous = body.previous_response_id && store.response(body.previous_response_id, owner, cutoff());
@@ -158,23 +160,25 @@ export function gateway({ store, config, engine, queue }) {
     const chunk = (delta, finish = null) => event(completion('chat.completion.chunk', [{ index: 0, delta, finish_reason: finish, logprobs: null }]));
     const position = { item_id: itemId, output_index: 0, content_index: 0 };
     const started = performance.now();
+    let chunks = 0, bytes = 0;
+    trace('api.queued', { queue_depth: queue.pending.length, active: queue.running });
     try {
       const answer = await queue.schedule(webURL(JSON.parse(row.adapter).url).origin, signal, async () => {
         signal.throwIfAborted();
+        trace('api.dequeued', { duration_ms: Math.round(performance.now() - started), queue_depth: queue.pending.length });
         const adapter = JSON.parse(row.adapter);
-        const context = await engine.context(adapter.url, adapter.origins, config.unseal(row.session));
+        const context = await timed(trace, 'browser_context', () => engine.context(adapter.url, adapter.origins, config.unseal(row.session), trace));
         const stop = () => { void context.close().catch(error => console.error('Browser close:', error.name)); };
         signal.addEventListener('abort', stop, { once: true });
         try {
           signal.throwIfAborted();
           const page = await engine.page(context);
-          const nav = await page.goto(adapter.url, { waitUntil: 'domcontentloaded' });
+          const nav = await timed(trace, 'navigation', () => page.goto(adapter.url, { waitUntil: 'domcontentloaded' }));
           if (!nav?.ok() || webURL(page.url()).origin !== webURL(adapter.url).origin) throw new Error('Provider navigation failed');
-          const selected = page.locator('css=' + adapter.selectors.model).last();
-          if ((await selected.innerText()).trim() !== adapter.modelLabel) throw new Error('Saved model label differs from the current page');
           await page.locator('css=' + adapter.selectors.newChat).click();
           await page.locator('css=' + adapter.selectors.response).first().waitFor({ state: 'detached' });
           if (await page.locator('css=' + adapter.selectors.user).count()) throw new Error('Provider did not create an empty conversation');
+          await timed(trace, 'select_model', () => selectModel(page, adapter, row.requested_label));
           if (stream) {
             res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' });
             if (chat) await chunk({ role: 'assistant' });
@@ -185,7 +189,12 @@ export function gateway({ store, config, engine, queue }) {
               await emit('response.content_part.added', { ...position, part: part('') });
             }
           }
-          return await generate(page, adapter, prompt, { signal, timeout: config.timeout, delta: async value => {
+          return await generate(page, adapter, prompt, {
+            signal, timeout: config.timeout,
+            step: (phase, operation) => timed(trace, phase, operation),
+            delta: async value => {
+            if (++chunks === 1) trace('api.first_output', { duration_ms: Math.round(performance.now() - started) });
+            bytes += Buffer.byteLength(value);
             if (stream && chat) await chunk({ content: value });
             if (stream && !chat) await emit('response.output_text.delta', { ...position, delta: value, logprobs: [] });
           } });
@@ -194,9 +203,13 @@ export function gateway({ store, config, engine, queue }) {
           await context.close();
         }
       });
+      trace('api.generated', { chunks, bytes, duration_ms: Math.round(performance.now() - started) });
       const item = output('completed', [part(answer)]);
       const result = response('completed', [item]);
-      if (!chat && body.store !== false) store.addResponse(id, owner, result, inputItems, [...messages, { role: 'assistant', content: answer }]);
+      if (!chat && body.store !== false) {
+        store.addResponse(id, owner, result, inputItems, [...messages, { role: 'assistant', content: answer }]);
+        trace('api.response_stored');
+      }
       store.event(chat ? 'chat.completions' : 'responses', 'passed', Math.round(performance.now() - started), body.model);
       if (!stream) return send(200, chat ? completion('chat.completion', [{ index: 0, message: { role: 'assistant', content: answer, refusal: null }, finish_reason: 'stop', logprobs: null }]) : result);
       if (chat) {
@@ -211,6 +224,7 @@ export function gateway({ store, config, engine, queue }) {
       res.end();
     } catch (error) {
       store.event(chat ? 'chat.completions' : 'responses', 'failed', Math.round(performance.now() - started), error.name);
+      trace('api.failed', { duration_ms: Math.round(performance.now() - started), error_type: error.name, reason: disconnected.signal.aborted ? 'disconnected' : signal.aborted ? 'deadline' : 'execution' }, 'warn');
       if (res.destroyed) return;
       const exposed = error instanceof HttpError ? error :
         new HttpError(signal.aborted ? 504 : 502, signal.aborted ? 'Browser request timed out' : 'Website execution failed. Check the integration and its selectors.', signal.aborted ? 'timeout' : 'provider_error');

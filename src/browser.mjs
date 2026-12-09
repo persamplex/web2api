@@ -9,13 +9,14 @@ export const checks = [
   ['stream', 'Incremental response'], ['newChat', 'New conversation'], ['model', 'Model discovery'],
   ['session', 'Session restoration']
 ];
-const selectorNames = ['input', 'send', 'user', 'response', 'generating', 'newChat', 'model', 'signedIn'];
+const selectorNames = ['input', 'send', 'user', 'response', 'generating', 'newChat', 'model', 'signedIn', 'modelMenu', 'modelOption'];
+const modelPattern = /^[a-zA-Z0-9][a-zA-Z0-9_./:-]{0,95}$/;
 
 export function adapterFrom(value) {
   if (!value || typeof value !== 'object') throw new Error('Provide an adapter object');
   const url = webURL(value.url);
   const model = value.model;
-  if (typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_./:-]{0,95}$/.test(model)) throw new Error('Enter a valid model ID');
+  if (typeof model !== 'string' || !modelPattern.test(model)) throw new Error('Enter a valid model ID');
   const modelLabel = value.modelLabel?.trim();
   if (!modelLabel || modelLabel.length > 200) throw new Error('Enter the model label displayed by the website');
   const origins = value.origins ?? [];
@@ -23,11 +24,24 @@ export function adapterFrom(value) {
   const selectors = {};
   for (const key of selectorNames) {
     const selector = value.selectors?.[key];
-    if (key === 'signedIn' && !selector) continue;
+    if (['signedIn', 'modelMenu', 'modelOption'].includes(key) && !selector) continue;
     if (typeof selector !== 'string' || !selector.trim() || selector.length > 500) throw new Error('Supply the ' + key + ' CSS selector');
     selectors[key] = selector.trim();
   }
-  return { url: url.href, model, modelLabel, origins: [...new Set(origins.map(origin => {
+  if (Boolean(selectors.modelMenu) !== Boolean(selectors.modelOption)) throw new Error('Provide both model menu and option selectors');
+  const alternatives = value.models ?? [];
+  if (!Array.isArray(alternatives) || alternatives.length > 7) throw new Error('Provide up to seven additional models');
+  const ids = new Set([model]), labels = new Set([modelLabel]);
+  const models = alternatives.map(item => {
+    const id = item?.id, label = typeof item?.label === 'string' ? item.label.trim() : '';
+    if (typeof id !== 'string' || !modelPattern.test(id) || !label || label.length > 200 || ids.has(id) || labels.has(label)) {
+      throw new Error('Each additional model needs a distinct valid ID and a distinct visible label');
+    }
+    ids.add(id);
+    labels.add(label);
+    return { id, label };
+  });
+  return { url: url.href, model, modelLabel, models, origins: [...new Set(origins.map(origin => {
     const parsed = webURL(origin);
     if (parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('Supporting URLs must be origins');
     return parsed.origin;
@@ -58,14 +72,14 @@ export class BrowserEngine {
     }).finally(() => { this.opening = undefined; });
     return this.opening;
   }
-  async context(url, allowed = [], storageState) {
+  async context(url, allowed = [], storageState, trace = () => {}) {
     if (this.active >= this.config.maxContexts) throw new Error('Browser context limit reached');
     this.active++;
     let context, proxy;
     try {
       const expected = new Set([webURL(url).origin, ...allowed.map(value => webURL(value).origin)]);
       const browser = this.browser?.isConnected() ? this.browser : await this.start();
-      proxy = await browserProxy(this.config, expected);
+      proxy = await browserProxy(this.config, expected, trace);
       context = await browser.newContext({
         proxy: { server: proxy.url, bypass: '<-loopback>' },
         viewport: { width: 1000, height: 600 }, storageState, serviceWorkers: 'block', acceptDownloads: false
@@ -76,7 +90,45 @@ export class BrowserEngine {
         return permit ? route.continue() : route.abort('blockedbyclient');
       });
       await context.routeWebSocket('**/*', socket => socket.close({ code: 1008, reason: 'WebSocket unavailable for this context' }));
-      context.once('close', () => { this.active--; proxy.close(); });
+      let requests = 0, failed = 0, pages = 0, eventBudget = 150;
+      context.on('page', page => {
+        pages++;
+        page.on('crash', () => trace('browser.page_crashed', {}, 'error'));
+        page.on('pageerror', () => {
+          if (eventBudget-- > 0) trace('browser.page_error', {}, 'warn');
+        });
+        page.on('console', message => {
+          if (eventBudget-- > 0) trace('browser.console', { reason: message.type() }, 'debug');
+        });
+      });
+      context.on('request', request => {
+        requests++;
+        if (eventBudget-- > 0) trace('browser.request', { method: request.method(), resource_type: request.resourceType() }, 'debug');
+      });
+      context.on('response', response => {
+        const status = response.status();
+        if (status >= 400) failed++;
+        if (eventBudget-- > 0) trace('browser.response', { status, resource_type: response.request().resourceType() }, 'debug');
+      });
+      context.on('requestfinished', request => {
+        if (eventBudget-- > 0) {
+          const timing = request.timing();
+          trace('browser.request_finished', { resource_type: request.resourceType(),
+            duration_ms: timing.responseEnd >= 0 ? Math.round(timing.responseEnd) : undefined,
+            ttfb_ms: timing.responseStart >= 0 ? Math.round(timing.responseStart) : undefined
+          }, 'debug');
+        }
+      });
+      context.on('requestfailed', request => {
+        failed++;
+        if (eventBudget-- > 0) trace('browser.request_failed', { resource_type: request.resourceType() }, 'debug');
+      });
+      trace('browser.context_opened', { contexts: this.active });
+      context.once('close', () => {
+        this.active--;
+        proxy.close();
+        trace('browser.context_closed', { contexts: this.active, requests, failed, pages });
+      });
       return context;
     } catch (error) {
       this.active--;
@@ -95,6 +147,43 @@ export class BrowserEngine {
     const browser = this.browser ?? await this.opening?.catch(() => undefined);
     await browser?.close();
   }
+}
+
+async function selectedLabel(locator) {
+  return locator.evaluate(element => (element instanceof HTMLSelectElement ?
+    element.selectedOptions[0]?.label || '' : element.innerText || '').trim());
+}
+
+export async function discoverModels(page, selectors) {
+  const current = css(page, selectors.model);
+  const selected = await selectedLabel(current);
+  const native = await current.evaluate(element => element instanceof HTMLSelectElement ?
+    Array.from(element.options).filter(option => !option.disabled && !option.hidden && !option.closest('optgroup')?.disabled)
+      .map(option => option.label.trim()) : null);
+  if (native) return { selected, labels: [...new Set(native.filter(Boolean))].slice(0, 40) };
+  if (!selectors.modelMenu) return { selected, labels: [selected].filter(Boolean) };
+  await css(page, selectors.modelMenu).click();
+  try {
+    const options = css(page, selectors.modelOption).filter({ visible: true });
+    await options.first().waitFor();
+    return { selected, labels: [...new Set((await options.allTextContents()).map(label => label.trim()).filter(Boolean))].slice(0, 40) };
+  } finally { await page.keyboard.press('Escape'); }
+}
+
+export async function selectModel(page, adapter, label) {
+  const selectors = adapter.selectors;
+  const current = css(page, selectors.model);
+  if (await selectedLabel(current) === label) return;
+  if (await current.evaluate(element => element instanceof HTMLSelectElement)) await current.selectOption({ label });
+  else if (selectors.modelMenu) {
+    await css(page, selectors.modelMenu).click();
+    const exactLabel = new RegExp(String.raw`^\s*` + RegExp.escape(label) + String.raw`\s*$`);
+    await css(page, selectors.modelOption).filter({ hasText: exactLabel, visible: true }).click();
+  }
+  await current.evaluate((element, expected) => {
+    const label = element instanceof HTMLSelectElement ? element.selectedOptions[0]?.label : element.innerText;
+    if (label?.trim() !== expected) throw new Error('The active model did not match the requested model');
+  }, label);
 }
 
 export async function inspect(page, point) {
@@ -201,7 +290,7 @@ export async function generate(page, adapter, prompt, { signal, timeout, step = 
   throw new Error(started ? 'Generation did not complete before the deadline' : 'The generation indicator was never visible');
 }
 
-export async function validate(engine, page, adapter, signal, report) {
+export async function validate(engine, page, adapter, signal, report, trace) {
   const results = [];
   const step = async (id, operation, measured) => {
     cancel(signal);
@@ -225,13 +314,17 @@ export async function validate(engine, page, adapter, signal, report) {
     if (!result?.ok() || webURL(page.url()).origin !== webURL(adapter.url).origin) throw new Error('Navigation did not load the expected origin');
   });
   await step('model', async () => {
-    if ((await text(page, adapter.selectors.model)).trim() !== adapter.modelLabel) throw new Error('The displayed model label differs from the adapter');
+    const discovery = await discoverModels(page, adapter.selectors);
+    const labels = [adapter.modelLabel, ...adapter.models.map(model => model.label)];
+    if (labels.some(label => !discovery.labels.includes(label))) throw new Error('A configured model label was not discovered');
+    await selectModel(page, adapter, adapter.modelLabel);
   });
   await step('newChat', async () => {
     await css(page, adapter.selectors.newChat).click();
     await css(page, adapter.selectors.input).waitFor({ state: 'visible' });
     await css(page, adapter.selectors.response).first().waitFor({ state: 'detached' });
     if (await css(page, adapter.selectors.user).count()) throw new Error('The new conversation still contains user messages');
+    await selectModel(page, adapter, adapter.modelLabel);
   });
   const started = performance.now();
   try {
@@ -243,9 +336,19 @@ export async function validate(engine, page, adapter, signal, report) {
     if (id) report({ id, state: signal.aborted ? 'Cancelled' : 'Failed', ms: Math.round(performance.now() - started), message: error.message.slice(0, 240) });
     throw error;
   }
+  for (const [index, model] of adapter.models.entries()) {
+    await step('model_' + (index + 2), async () => {
+      await css(page, adapter.selectors.newChat).click();
+      await css(page, adapter.selectors.response).first().waitFor({ state: 'detached' });
+      await selectModel(page, adapter, model.label);
+      await generate(page, adapter, 'Reply with a short greeting for this integration test.', {
+        timeout: engine.config.timeout, signal, verifyStream: true
+      });
+    });
+  }
   const session = await step('session', async () => {
     const state = await page.context().storageState({ indexedDB: true });
-    const restored = await engine.context(adapter.url, adapter.origins, state);
+    const restored = await engine.context(adapter.url, adapter.origins, state, trace);
     try {
       const verification = await engine.page(restored);
       const result = await verification.goto(adapter.url, { waitUntil: 'domcontentloaded' });
